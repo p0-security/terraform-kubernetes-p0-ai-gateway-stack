@@ -1,4 +1,4 @@
-# terraform-kubernetes-ai-gateway-stack
+# terraform-kubernetes-p0-ai-gateway-stack
 
 Terraform module that deploys [agentic-gateway](https://github.com/p0-security/agentic-gateway) via the [ai-gateway-stack](https://github.com/p0-security/p0-helm-oauthed-mcp) umbrella Helm chart. The chart bundles Envoy Gateway, cert-manager, Let's Encrypt (ACME HTTP-01), PostgreSQL, and Valkey into a single install.
 
@@ -13,18 +13,44 @@ provider "helm" {
 
 module "ai_gateway_stack" {
   source  = "p0-security/ai-gateway-stack/kubernetes"
-  version = "0.3.0"
+  version = "1.3.0"
+
+  chart_version = "1.3.0-beta"
 
   values = [
-    file("${path.module}/values.yaml"),
     yamlencode({
       letsEncrypt = {
-        email = var.acme_email
         env   = "prod"
+        email = "<your-email>"
       }
-      "agentic-gateway" = {
+
+      # local-path: for a non-production setup only. Its data is not durable.
+      postgresql = {
+        storageClass = "local-path"
+      }
+      victorialogs = {
+        storageClass = "local-path"
+      }
+      valkey = {
+        storageClass = "local-path"
+      }
+
+      "ai-gateway" = {
         gateway = {
-          className = "agentic-gateway"  # must be unique per release in the cluster
+          className = "<gateway-class-name>"
+          host      = "<gateway-hostname>"
+        }
+        authServer = {
+          oidcClientId = "<oauth-client-id>"
+          p0Url        = "https://api.p0.app/o/<your-org>"
+        }
+        accessProxy = {
+          p0Url               = "https://api.p0.app/o/<your-org>"
+          manageAllowedEmails = "<p0-service-account-email>"
+        }
+        braekhus = {
+          orgSlug   = "<your-org>"
+          gatewayId = "<gateway-id>"
         }
       }
     }),
@@ -32,9 +58,15 @@ module "ai_gateway_stack" {
 }
 ```
 
+This is the minimal configuration. `letsEncrypt.env = "prod"` overrides the chart's default of `staging`, which issues untrusted certificates. Every other key is required. See [Chart values](https://docs.p0.dev/agentic-access/agentic-gateway/gateway/deploy/chart-values/batteries-included-chart) for what each value does.
+
+> **`local-path` is for a non-production setup only.** Its data is not durable. For a production install, choose your own StorageClasses, and an encrypted one for Valkey; see [Valkey storage](#valkey-storage).
+
+`chart_version` is required and takes an exact chart version. See the [compatibility matrix](#compatibility-matrix) for the versions each module version supports.
+
 Values are merged left-to-right (last wins), equivalent to `helm install -f`. See the [chart's values.yaml](https://github.com/p0-security/p0-helm-oauthed-mcp/blob/main/values.yaml) for the full schema.
 
-There is no secret setup step to run before `terraform apply`. The chart creates `app-secrets` itself, from a pre-install hook. The cluster prerequisites still apply, though — a working block-storage StorageClass for the bundled PostgreSQL, which on EKS means the EBS CSI driver add-on. Those are listed in the [chart's deployment guide](https://github.com/p0-security/p0-helm-oauthed-mcp#prerequisites).
+Cluster prerequisites apply: A working block-storage StorageClass for the bundled PostgreSQL, VictoriaLogs, and Valkey. EKS requires the EBS CSI driver add-on. Name the classes in `values`, and make Valkey's an encrypted one; see [Valkey storage](#valkey-storage). Values are listed in the [chart's deployment guide](https://github.com/p0-security/p0-helm-oauthed-mcp#prerequisites).
 
 Afterwards, patch in the real OIDC client secret, and on an external database the real PostgreSQL password. The hook writes a placeholder for the first and never overwrites either once set. Restart both Deployments after patching — they read the Secret when a pod starts, so running pods keep the old value until they are replaced:
 
@@ -46,9 +78,35 @@ kubectl -n <namespace> patch secret app-secrets \
 kubectl -n <namespace> rollout restart deploy/agentic-auth-server deploy/agentic-gateway-server
 ```
 
-If your secrets already come from External Secrets or Vault, set `agentic-gateway.secretsJob.enabled: false` in `values` and create the Secret yourself. It has to exist before the release is created, so with `create_namespace = true` the namespace does not exist yet at that point — create it outside Terraform and set `create_namespace = false`, or let a separate `kubernetes_namespace` resource own it.
+If your secrets already come from External Secrets or Vault, set `ai-gateway.secretsJob.enabled: false` in `values` and create the Secret yourself. It has to exist before the release is created, so with `create_namespace = true` the namespace does not exist yet at that point — create it outside Terraform and set `create_namespace = false`, or let a separate `kubernetes_namespace` resource own it.
 
 For all post-deploy steps (DNS, verification, staging→prod), follow the [deployment guide](https://github.com/p0-security/p0-helm-oauthed-mcp#deploy).
+
+## Valkey storage
+
+From chart 1.3.0-beta, the bundled Valkey keeps its data on a PersistentVolumeClaim. Set its StorageClass in your values file, next to `postgresql.storageClass` and `victorialogs.storageClass`:
+
+```yaml
+valkey:
+  storageClass: <encrypted-class>
+  storageSize: 1Gi  # optional; the chart defaults to 1Gi
+```
+
+**The class must be encrypted.** Valkey's volume holds credentials, including the gateway's registrations with upstream authorization servers. Reuse `postgresql.storageClass` only if that class is encrypted; EKS's stock `gp2` is not. The module cannot tell whether a class is encrypted, so this is on you to check. The chart's [block storage section](https://github.com/p0-security/ai-gateway-stack#block-storage-provisioner) describes what Valkey holds and how to encrypt its volume.
+
+**Without a StorageClass**, run Valkey outside the chart. Set `valkey.enabled: false` and point the auth server's caches at your own Valkey:
+
+```yaml
+valkey:
+  enabled: false
+ai-gateway:
+  authServer:
+    caches: '{"valkey":{"url":"redis://<your-valkey-host>:6379"},"defaults":[{"type":"memory"},{"type":"valkey"}]}'
+```
+
+`terraform plan` fails if no `values` string sets either `valkey.storageClass` or `valkey.enabled: false`. Without the check, the chart would fail with "storageClass is required" partway through `terraform apply`. The check reads the strings the way Helm merges them, so a later string overrides an earlier one.
+
+Changing `valkey.storageClass` on a running release fails, because a claim's StorageClass is immutable. The chart's README has the [steps to switch classes](https://github.com/p0-security/ai-gateway-stack#block-storage-provisioner).
 
 ## Migrating from `p0-agentic-gateway-stack`
 
@@ -99,10 +157,15 @@ rather than `oauthed-mcp`.
 
 ## Compatibility matrix
 
-Each module version pins an exact chart version. To use a specific chart version, use the corresponding module version.
+From 1.3.0, the module installs the chart version you pass in `chart_version`. The row shows the chart version that module version was tested with. Earlier module versions pin an exact chart version, so to use one of those chart versions, use the corresponding module version.
 
 | Module version | Chart version |
 |----------------|---------------|
+| 1.3.0          | `chart_version` (1.3.0-beta) |
+| 1.2.0-beta     | 1.2.0-beta    |
+| 1.1.0-beta     | 1.1.0-beta    |
+| 1.0.0-beta     | 1.0.0-beta    |
+| 0.6.0          | 0.16.0        |
 | 0.5.0          | 0.14.0        |
 | 0.4.0          | 0.13.0        |
 | 0.3.1          | 0.12.0        |
@@ -114,6 +177,23 @@ and their matrices live with them: 0.2.0–0.2.3 (chart 0.10.0–0.11.0) in
 and 0.1.x (chart 0.8.6 and earlier) in
 [terraform-kubernetes-p0-oauthed-mcp](https://github.com/p0-security/terraform-kubernetes-p0-oauthed-mcp#compatibility-matrix).
 Both are archived.
+
+## Upgrading to 1.3.0
+
+Module 1.3.0 no longer pins the chart. Two changes are needed before `terraform plan` succeeds:
+
+- **Set `chart_version`** to `"1.3.0-beta"`. The input is required and takes an exact version, not a range.
+- **Configure Valkey storage** in your values file: set `valkey.storageClass` to an encrypted class, or set `valkey.enabled: false` and point `ai-gateway.authServer.caches` at an external Valkey. See [Valkey storage](#valkey-storage).
+
+The apply restarts Valkey. Valkey is unavailable for up to a minute and comes back empty this once. Users will need to re-authorize upstream MCP servers. Later restarts keep data. The chart's [upgrade notes](https://github.com/p0-security/ai-gateway-stack#upgrading-from-chart-120-beta-or-earlier) cover rollback.
+
+## Upgrading to 1.1.0-beta
+
+Module 1.1.0-beta pins chart 1.1.0-beta, which renames the gateway subchart's values key from `agentic-gateway` to `ai-gateway`. The module rewrites a top-level `agentic-gateway` key to `ai-gateway` in each `values` string, so existing values keep working without edits. A single string that sets both keys fails at plan, because the two cannot be merged reliably; move its `agentic-gateway` settings under `ai-gateway`. Separate strings may use different keys.
+
+The rewrite is temporary, and a later module release removes it. Move your values to `ai-gateway`, and the component keys to `authServer` and `accessProxy`, when convenient. The chart's [upgrade notes](https://github.com/p0-security/ai-gateway-stack#upgrading) describe the new keys.
+
+The first apply shows a `values` diff only for strings that used the old key, since the module re-encodes them. No manifest change is expected beyond the chart upgrade itself.
 
 ## Upgrading to 0.5.0
 
@@ -136,6 +216,7 @@ A new install needs no extra step.
 
 | Name | Description | Type | Default |
 |------|-------------|------|---------|
+| chart\_version | Exact ai-gateway-stack chart version to install. | `string` | n/a (required) |
 | release\_name | Helm release name. | `string` | `"agentic-gateway"` |
 | namespace | Kubernetes namespace to deploy into. | `string` | `"agentic-gateway"` |
 | create\_namespace | Create the namespace if it does not exist. | `bool` | `true` |
