@@ -12,8 +12,8 @@ provider "helm" {
 }
 
 module "ai_gateway_stack" {
-  source  = "p0-security/ai-gateway-stack/kubernetes"
-  version = "1.3.0"
+  source  = "p0-security/p0-ai-gateway-stack/kubernetes"
+  version = "1.4.0"
 
   chart_version = "1.3.0-beta"
 
@@ -119,7 +119,7 @@ Repointing is a `source` and `version` change, nothing more:
 
 ```hcl
 module "ai_gateway_stack" {
-  source  = "p0-security/ai-gateway-stack/kubernetes"
+  source  = "p0-security/p0-ai-gateway-stack/kubernetes"
   version = "0.3.0"
 
   values = [...]
@@ -161,6 +161,7 @@ From 1.3.0, the module installs the chart version you pass in `chart_version`. T
 
 | Module version | Chart version |
 |----------------|---------------|
+| 1.4.0          | `chart_version` (1.3.0-beta) |
 | 1.3.0          | `chart_version` (1.3.0-beta) |
 | 1.2.0-beta     | 1.2.0-beta    |
 | 1.1.0-beta     | 1.1.0-beta    |
@@ -177,6 +178,16 @@ and their matrices live with them: 0.2.0–0.2.3 (chart 0.10.0–0.11.0) in
 and 0.1.x (chart 0.8.6 and earlier) in
 [terraform-kubernetes-p0-oauthed-mcp](https://github.com/p0-security/terraform-kubernetes-p0-oauthed-mcp#compatibility-matrix).
 Both are archived.
+
+## Upgrading to 1.4.0
+
+`wait` now defaults to `true`, matching the Helm provider. `terraform apply`
+blocks until the release's Pods, Deployments and LoadBalancer Services are
+ready, or until `timeout` passes, and fails if they are not ready by then. Set
+`wait = false` to keep the old behaviour, where the apply returns as soon as
+Helm has submitted the manifests.
+
+No other inputs or defaults changed.
 
 ## Upgrading to 1.3.0
 
