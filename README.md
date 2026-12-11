@@ -41,7 +41,10 @@ module "ai_gateway_stack" {
           host      = "<gateway-hostname>"
         }
         authServer = {
+          # oidcIssuer is your identity provider's issuer URL. For Google, https://accounts.google.com.
+          # Okta and Entra ID also need oidcRequireEmailVerified = "false".
           oidcClientId = "<oauth-client-id>"
+          oidcIssuer   = "https://your-identity-provider.example.com"
           p0Url        = "https://api.p0.app/o/<your-org>"
         }
         accessProxy = {
